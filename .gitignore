@@ -11,6 +11,8 @@ TEST_PLAN.md
 
 # Script output folders
 AZURE/Get-VeeamAzureSizing/VeeamAzureSizing_*/
+NutanixAHV/Start-VeeamAHVSureBackup/VeeamAHVSureBackup_*/
+NutanixAHV/Start-VeeamAHVSureBackup/VeeamAHVSureBackup_*.zip
 
 # OS files
 .DS_Store
