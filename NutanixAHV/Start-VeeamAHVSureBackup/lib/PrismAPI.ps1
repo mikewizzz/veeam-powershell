@@ -843,14 +843,59 @@ function Get-PrismVMByName {
   <#
   .SYNOPSIS
     Find a VM by name in Prism Central (v3/v4)
+  .DESCRIPTION
+    Why this doesn't use `$filter=name eq '...'` on v4: some Prism Central
+    builds throw HTTP 500/503 on that endpoint when the filter resolves to a
+    real VM (the probe with a sentinel name succeeds, but the same shape with
+    a real value 500s). Listing and filtering client-side is reliable.
+
+    Falls back to v3 `vms/list` when the v4 vmm list endpoint is degraded
+    (returns 500/503 on populated result sets — observed on some PC builds).
+    v3 routes through a different PC backend and tends to stay up when vmm
+    is unhealthy. Normalized v3 entities expose `.extId` and `.name` so
+    callers can keep their existing v4 access pattern.
   #>
   param([Parameter(Mandatory = $true)][string]$Name)
 
   if ($script:PrismApiVersion -eq "v4") {
-    $escapedName = $Name -replace "'", "''"
-    $endpoint = "$($script:PrismEndpoints.VMs)?`$filter=name eq '$escapedName'"
-    $raw = Resolve-PrismResponseBody (Invoke-PrismAPI -Method "GET" -Endpoint $endpoint)
-    return $raw.data | Where-Object { $_.name -eq $Name }
+    try {
+      $nameMatches = New-Object System.Collections.Generic.List[object]
+      $pageSize = 100
+      $page = 0
+      do {
+        $endpoint = "$($script:PrismEndpoints.VMs)?`$page=$page&`$limit=$pageSize"
+        $raw = Resolve-PrismResponseBody (Invoke-PrismAPI -Method "GET" -Endpoint $endpoint)
+        $items = @($raw.data)
+        foreach ($vm in $items) {
+          if ($vm.name -eq $Name) { $nameMatches.Add($vm) }
+        }
+        $page++
+      } while ($items.Count -eq $pageSize)
+      return ,$nameMatches.ToArray()
+    }
+    catch {
+      Write-Log "v4 vmm list failed ($($_.Exception.Message)), falling back to v3 vms/list for name lookup" -Level "WARNING"
+      $v3Matches = New-Object System.Collections.Generic.List[object]
+      $offset = 0
+      $pageSize = 100
+      do {
+        $body = @{ kind = "vm"; length = $pageSize; offset = $offset; filter = "vm_name==$Name" }
+        $raw = Resolve-PrismResponseBody (Invoke-PrismAPI -Method "POST" -Endpoint "nutanix/v3/vms/list" -Body $body)
+        $entities = @($raw.entities)
+        foreach ($entity in $entities) {
+          if ($entity.spec.name -eq $Name) {
+            $v3Matches.Add([PSCustomObject]@{
+              extId     = $entity.metadata.uuid
+              name      = $entity.spec.name
+              _v3Entity = $entity
+            })
+          }
+        }
+        $total = if ($raw.metadata.total_matches) { [int]$raw.metadata.total_matches } else { 0 }
+        $offset += $pageSize
+      } while ($offset -lt $total)
+      return ,$v3Matches.ToArray()
+    }
   }
   else {
     $result = Invoke-PrismAPI -Method "POST" -Endpoint "vms/list" -Body @{
@@ -1037,7 +1082,7 @@ function Set-PrismVMNIC {
       }
       $putResult = Invoke-PrismAPI -Method "PUT" -Endpoint "$nicsEndpoint/$nicId" -Body $nicBody -IfMatch $nicEtag
       $taskId = _ExtractTaskId $putResult
-      if ($taskId) { Wait-PrismTask -TaskUUID $taskId -TimeoutSec 120 }
+      if ($taskId) { $null = Wait-PrismTask -TaskUUID $taskId -TimeoutSec 120 }
     }
 
     if ($nics.Count -eq 0) {
@@ -1048,7 +1093,7 @@ function Set-PrismVMNIC {
       }
       $postResult = Invoke-PrismAPI -Method "POST" -Endpoint $nicsEndpoint -Body $newNic
       $taskId = _ExtractTaskId $postResult
-      if ($taskId) { Wait-PrismTask -TaskUUID $taskId -TimeoutSec 120 }
+      if ($taskId) { $null = Wait-PrismTask -TaskUUID $taskId -TimeoutSec 120 }
     }
   }
   else {
@@ -1063,7 +1108,7 @@ function Set-PrismVMNIC {
     }
     $putResult = Invoke-PrismAPI -Method "PUT" -Endpoint "vms/$VMUUID" -Body $body
     $taskId = _ExtractTaskId $putResult
-    if ($taskId) { Wait-PrismTask -TaskUUID $taskId -TimeoutSec 120 }
+    if ($taskId) { $null = Wait-PrismTask -TaskUUID $taskId -TimeoutSec 120 }
   }
 }
 
@@ -1084,7 +1129,7 @@ function Set-PrismVMPowerState {
     $action = if ($State -eq "OFF") { "power-off" } else { "power-on" }
     $result = Invoke-PrismAPI -Method "POST" -Endpoint "$($script:PrismEndpoints.VMs)/$UUID/`$actions/$action" -Body @{}
     $taskId = _ExtractTaskId $result
-    if ($taskId) { Wait-PrismTask -TaskUUID $taskId -TimeoutSec 120 }
+    if ($taskId) { $null = Wait-PrismTask -TaskUUID $taskId -TimeoutSec 120 }
   }
   else {
     # v3: GET spec, modify power_state, PUT — preserve full metadata
@@ -1096,7 +1141,7 @@ function Set-PrismVMPowerState {
     }
     $putResult = Invoke-PrismAPI -Method "PUT" -Endpoint "vms/$UUID" -Body $body
     $taskId = _ExtractTaskId $putResult
-    if ($taskId) { Wait-PrismTask -TaskUUID $taskId -TimeoutSec 120 }
+    if ($taskId) { $null = Wait-PrismTask -TaskUUID $taskId -TimeoutSec 120 }
   }
 }
 
@@ -1115,7 +1160,7 @@ function Remove-PrismVM {
       $deleteResult = Invoke-PrismAPI -Method "DELETE" -Endpoint "$($script:PrismEndpoints.VMs)/$UUID" -IfMatch $etag
       $taskId = _ExtractTaskId $deleteResult
       if ($taskId) {
-        Wait-PrismTask -TaskUUID $taskId -TimeoutSec 300
+        $null = Wait-PrismTask -TaskUUID $taskId -TimeoutSec 300
       }
     }
     else {
@@ -1125,7 +1170,7 @@ function Remove-PrismVM {
         $taskId = $deleteResult.status.execution_context.task_uuid
       }
       if ($taskId) {
-        Wait-PrismTask -TaskUUID $taskId -TimeoutSec 300
+        $null = Wait-PrismTask -TaskUUID $taskId -TimeoutSec 300
       }
     }
     Write-Log "Deleted VM: $UUID" -Level "INFO"

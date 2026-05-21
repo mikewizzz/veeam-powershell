@@ -438,39 +438,32 @@ try {
   $restorePointsList = New-Object System.Collections.Generic.List[object]
 
   if ($allProtectedVMs -and @($allProtectedVMs).Count -gt 0) {
-    Write-Log "Resolving real restore points via VBR Core REST API..." -Level "INFO"
+    Write-Log "Resolving AHV restore points via VBR Core REST API..." -Level "INFO"
+    $skippedNoRP = 0
     foreach ($vm in @($allProtectedVMs)) {
-      # Look up real restore point metadata from VBR Core API
       $vbrRP = Get-VBRObjectRestorePoints -VMName $vm.name
 
-      if ($vbrRP) {
-        $rpInfo = [PSCustomObject]@{
-          VMName         = $vm.name
-          JobName        = if ($vm.protectionDomain) { $vm.protectionDomain } elseif ($vbrRP.BackupName) { $vbrRP.BackupName } else { "N/A" }
-          RestorePointId = $vbrRP.Id
-          CreationTime   = $vbrRP.CreationTime
-          BackupSize     = if ($vm.vmSize) { $vm.vmSize } else { 0 }
-          IsConsistent   = $true
-          ClusterId      = $vm.clusterId
-          ClusterName    = $vm.clusterName
-        }
+      if (-not $vbrRP) {
+        Write-Log "  Skipping '$($vm.name)' — no usable AHV restore point in VBR catalog" -Level "WARNING"
+        $skippedNoRP++
+        continue
       }
-      else {
-        # Fallback: use VBAHV Plugin VM ID if VBR Core API lookup fails
-        Write-Log "  VBR Core API lookup failed for '$($vm.name)' — using plugin VM ID as fallback" -Level "WARNING"
-        $rpInfo = [PSCustomObject]@{
-          VMName         = $vm.name
-          JobName        = if ($vm.protectionDomain) { $vm.protectionDomain } else { "N/A" }
-          RestorePointId = $vm.id
-          CreationTime   = Get-Date
-          BackupSize     = if ($vm.vmSize) { $vm.vmSize } else { 0 }
-          IsConsistent   = $true
-          ClusterId      = $vm.clusterId
-          ClusterName    = $vm.clusterName
-        }
+
+      $rpInfo = [PSCustomObject]@{
+        VMName         = $vm.name
+        JobName        = if ($vm.protectionDomain) { $vm.protectionDomain } elseif ($vbrRP.BackupName) { $vbrRP.BackupName } else { "N/A" }
+        RestorePointId = $vbrRP.Id
+        CreationTime   = $vbrRP.CreationTime
+        BackupSize     = if ($vm.vmSize) { $vm.vmSize } else { 0 }
+        IsConsistent   = $true
+        ClusterId      = $vm.clusterId
+        ClusterName    = $vm.clusterName
       }
       $restorePointsList.Add($rpInfo)
       Write-Log "  Found protected VM: '$($rpInfo.VMName)' on cluster '$($rpInfo.ClusterName)' (restore point: $($rpInfo.CreationTime.ToString('yyyy-MM-dd HH:mm')))" -Level "INFO"
+    }
+    if ($skippedNoRP -gt 0) {
+      Write-Log "Skipped $skippedNoRP VM(s) with no usable AHV restore points" -Level "WARNING"
     }
   }
 

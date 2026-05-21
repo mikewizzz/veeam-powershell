@@ -217,61 +217,69 @@ function Invoke-VBRCoreAPI {
 function Get-VBRObjectRestorePoints {
   <#
   .SYNOPSIS
-    Look up real restore points for a VM via VBR Core REST API
+    Look up the latest usable AHV-plugin restore point for a VM via VBR Core REST API.
   .DESCRIPTION
-    Two-step lookup via VBR Core REST API:
-    1. GET /api/v1/backupObjects?nameFilter={name} — find the backup object
-    2. GET /api/v1/backupObjects/{id}/restorePoints — get latest restore point
-    Returns real RestorePointId, CreationTime, and metadata from the VBR database.
+    Single-step lookup against the flat /api/v1/restorePoints collection, filtered
+    server-side to the AHV plugin's platformId (the plugin extension GUID) and the
+    VM name. Returns the most recent restore point whose allowedOperations is
+    non-empty — empty allowedOperations means VBR cannot operate on the backup
+    (orphaned / unindexed / VmConfig extraction will 404 from the AHV plugin).
+
+    Why this works:
+      - The AHV plugin appears in VBR's catalog as platformName=CustomPlatform
+        with platformId equal to its extension GUID, so platformIdFilter is the
+        reliable way to pick AHV restore points out of the mixed CustomPlatform
+        bucket (which also contains Veeam Agent, NAS, Entra ID, etc.).
+      - VBR-issued restore point IDs are the same IDs the AHV plugin accepts at
+        /restorePoints/{id}/metadata and /restorePoints/restore.
+      - Restore points with empty allowedOperations fail "Valid Restore Point
+        was not found for VmConfig extraction" on the plugin's /metadata endpoint
+        even though they exist in VBR's catalog.
   .PARAMETER VMName
-    VM name to search for in backup restore points
+    VM name to search for. Server-side nameFilter is substring/contains; this
+    function does an exact-name match on the response before selecting.
   #>
   param(
     [Parameter(Mandatory = $true)][string]$VMName
   )
 
   try {
-    # Two-step lookup: find backup object by name, then get its restore points
-    # Step 1: GET /api/v1/backupObjects?nameFilter={name}
     $encodedName = [System.Uri]::EscapeDataString($VMName)
-    $objectResult = Invoke-VBRCoreAPI -Method "GET" -Endpoint "backupObjects?nameFilter=$encodedName"
+    $platformId = $script:VBAHV_EXTENSION_GUID
+    $endpoint = "restorePoints?platformIdFilter=$platformId&nameFilter=$encodedName&orderColumn=CreationTime&orderAsc=false&limit=50"
+    $result = Invoke-VBRCoreAPI -Method "GET" -Endpoint $endpoint
 
-    $objects = $objectResult.data
-    if ($null -eq $objectResult.data) { $objects = $objectResult }
+    $points = $result.data
+    if ($null -eq $result.data) { $points = $result }
+    if (-not $points -or @($points).Count -eq 0) { return $null }
 
-    if (-not $objects -or @($objects).Count -eq 0) { return $null }
+    $usable = @($points) |
+      Where-Object { $_.name -eq $VMName } |
+      Where-Object { $_.allowedOperations -and @($_.allowedOperations).Count -gt 0 }
 
-    # Find exact name match among backup objects
-    $backupObj = @($objects) | Where-Object { $_.name -eq $VMName } | Select-Object -First 1
-    if (-not $backupObj) { $backupObj = @($objects)[0] }
-
-    $objectId = $backupObj.id
-    if (-not $objectId) { return $null }
-
-    # Step 2: GET /api/v1/backupObjects/{id}/restorePoints?orderAsc=false&limit=1
-    $rpResult = Invoke-VBRCoreAPI -Method "GET" -Endpoint "backupObjects/$objectId/restorePoints?orderAsc=false&limit=1"
-
-    $points = $rpResult.data
-    if ($null -eq $rpResult.data) { $points = $rpResult }
-
-    if ($points -and @($points).Count -gt 0) {
-      $match = @($points)[0]
-
-      # Parse creation time with culture-invariant format (VBR returns ISO 8601)
-      $parsedTime = Get-Date
-      if ($match.creationTime) {
-        try { $parsedTime = [datetime]::Parse("$($match.creationTime)", [System.Globalization.CultureInfo]::InvariantCulture) }
-        catch { }
+    if (@($usable).Count -eq 0) {
+      $broken = @($points) | Where-Object { $_.name -eq $VMName }
+      if (@($broken).Count -gt 0) {
+        Write-Log "  '$VMName' has $(@($broken).Count) AHV restore point(s) in VBR but none are usable (empty allowedOperations — backup likely needs rescan)" -Level "WARNING"
       }
+      return $null
+    }
 
-      return [PSCustomObject]@{
-        Id           = $match.id
-        Name         = if ($match.name) { $match.name } else { $VMName }
-        CreationTime = $parsedTime
-        BackupId     = $match.backupId
-        BackupName   = if ($match.backupName) { $match.backupName } else { $null }
-        PlatformName = if ($match.platformName) { $match.platformName } else { $null }
-      }
+    $match = @($usable)[0]
+
+    $parsedTime = Get-Date
+    if ($match.creationTime) {
+      try { $parsedTime = [datetime]::Parse("$($match.creationTime)", [System.Globalization.CultureInfo]::InvariantCulture) }
+      catch { }
+    }
+
+    return [PSCustomObject]@{
+      Id           = $match.id
+      Name         = if ($match.name) { $match.name } else { $VMName }
+      CreationTime = $parsedTime
+      BackupId     = $match.backupId
+      BackupName   = if ($match.backupName) { $match.backupName } else { $null }
+      PlatformName = if ($match.platformName) { $match.platformName } else { $null }
     }
   }
   catch {
@@ -519,17 +527,15 @@ function Get-VBAHVProtectedVMs {
   .SYNOPSIS
     Discover protected VMs across all Prism Centrals via VBAHV Plugin REST API
   .DESCRIPTION
-    The v9 API has no flat GET /restorePoints endpoint. VM discovery goes through:
+    The v9 API has no listing endpoint for restore points at all. VM discovery
+    goes through:
     1. GET /prismCentrals — list all registered Prism Centrals
     2. GET /prismCentrals/{id}/vms — paginated VM list per Prism Central
 
     Each VirtualMachine object includes id, name, clusterId, clusterName, disks,
-    networkAdapters. The VM id is the Nutanix environment UUID. For restore operations,
-    the restorePointId required by POST /restorePoints/restore comes from the VBR core
-    REST API (GET /api/v1/backupObjects/{id}/restorePoints), not from this endpoint.
-
-    NOTE: The VM id from this endpoint may work directly as restorePointId for
-    /restorePoints/{id}/metadata — verify against real infrastructure.
+    networkAdapters. The VM id is the Nutanix environment UUID — NOT a restore
+    point ID. Restore point IDs come from VBR Core via
+    /api/v1/restorePoints?platformIdFilter={AHV-extension-GUID}.
   .PARAMETER VMNames
     Optional filter: only return VMs matching these names
   #>
@@ -859,9 +865,8 @@ function Start-AHVFullRestore {
         }
       }
       else {
-        Write-Log "  CRITICAL: Isolated network '$($IsolatedNetwork.Name)' not found on Prism Element v2 API" -Level "ERROR"
-        Write-Log "  Veeam uses NutanixV2Client.CreateVmAsync internally — network must exist at PE level" -Level "ERROR"
-        Write-Log "  Create the isolated network directly on Prism Element, not just Prism Central" -Level "ERROR"
+        Write-Log "  PE-level cross-validation of isolated network skipped (PE not reachable with PC credentials, or network not visible at PE)" -Level "WARNING"
+        Write-Log "  Restore will proceed using Veeam's internal PE access — if the network is genuinely missing, the restore session will fail with a clear error" -Level "WARNING"
       }
     }
 
@@ -949,6 +954,7 @@ function Start-AHVFullRestore {
             $result = $sessionStatus.result
             if ($result -eq "Success" -or $result -eq "Warning") {
               Write-Log "  Full restore completed in ${elapsed}s (result: $result)" -Level "SUCCESS"
+              Write-Log "  Session response (diagnostic): $($sessionStatus | ConvertTo-Json -Depth 10 -Compress)" -Level "INFO"
               break
             }
             else {

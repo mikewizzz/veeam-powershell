@@ -276,9 +276,22 @@ function Test-OrphanVMs {
   try {
     $orphans = @()
     if ($script:PrismApiVersion -eq "v4") {
-      $endpoint = "$($script:PrismEndpoints.VMs)?`$filter=startswith(name, 'SureBackup_')&`$limit=50"
-      $raw = Resolve-PrismResponseBody (Invoke-PrismAPI -Method "GET" -Endpoint $endpoint)
-      if ($raw.data) { $orphans = @($raw.data) }
+      try {
+        $endpoint = "$($script:PrismEndpoints.VMs)?`$filter=startswith(name, 'SureBackup_')&`$limit=50"
+        $raw = Resolve-PrismResponseBody (Invoke-PrismAPI -Method "GET" -Endpoint $endpoint)
+        if ($raw.data) { $orphans = @($raw.data) }
+      }
+      catch {
+        # v4 vmm list endpoint degraded on some PC builds — fall back to v3 vms/list
+        Write-Log "v4 vmm list failed ($($_.Exception.Message)), falling back to v3 vms/list for orphan check" -Level "WARNING"
+        $body = @{ kind = "vm"; length = 100 }
+        $raw = Resolve-PrismResponseBody (Invoke-PrismAPI -Method "POST" -Endpoint "nutanix/v3/vms/list" -Body $body)
+        if ($raw.entities) {
+          # Normalize to v4 shape so the .name access below keeps working
+          $orphans = @($raw.entities | Where-Object { $_.spec.name -like "SureBackup_*" } |
+            ForEach-Object { [PSCustomObject]@{ extId = $_.metadata.uuid; name = $_.spec.name } })
+        }
+      }
     }
     else {
       # v3 filter does not reliably support wildcards — fetch and filter client-side

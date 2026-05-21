@@ -1653,20 +1653,19 @@ Describe "Get-VBRObjectRestorePoints" {
   BeforeEach {
     $script:LogEntries = New-Object System.Collections.Generic.List[object]
     $script:VBRCoreBaseUrl = "https://vbr01:9419/api/v1"
+    $script:VBAHV_EXTENSION_GUID = "799a5a3e-ae1e-4eaf-86eb-8a9acc2670e2"
     $script:VBAHVHeaders = @{
       "Authorization" = "Bearer test-token"
       "Content-Type"  = "application/json"
     }
   }
 
-  It "returns latest restore point for exact VM name match" {
+  It "returns latest usable restore point filtered to AHV platformId" {
     Mock Invoke-VBRCoreAPI {
-      @{ data = @(@{ id = "obj1"; name = "dc01" }) }
-    } -ParameterFilter { $Endpoint -like "backupObjects?nameFilter=*" }
-
-    Mock Invoke-VBRCoreAPI {
-      @{ data = @(@{ id = "rp1"; name = "dc01"; creationTime = "2026-03-07T10:00:00Z"; backupId = "b1"; backupName = "Daily Backup" }) }
-    } -ParameterFilter { $Endpoint -like "backupObjects/*/restorePoints*" }
+      @{ data = @(
+        @{ id = "rp1"; name = "dc01"; creationTime = "2026-03-07T10:00:00Z"; backupId = "b1"; backupName = "Daily Backup"; allowedOperations = @("StartFlrRestore") }
+      ) }
+    } -ParameterFilter { $Endpoint -like "restorePoints?platformIdFilter=799a5a3e*" }
 
     $result = Get-VBRObjectRestorePoints -VMName "dc01"
     $result.Id | Should -Be "rp1"
@@ -1674,23 +1673,47 @@ Describe "Get-VBRObjectRestorePoints" {
     $result.BackupName | Should -Be "Daily Backup"
   }
 
-  It "returns null when no backup objects found" {
+  It "skips restore points with empty allowedOperations and picks the next usable one" {
+    Mock Invoke-VBRCoreAPI {
+      @{ data = @(
+        @{ id = "rp-broken"; name = "dc01"; creationTime = "2026-03-08T10:00:00Z"; backupId = "b1"; allowedOperations = @() },
+        @{ id = "rp-good";   name = "dc01"; creationTime = "2026-03-07T10:00:00Z"; backupId = "b2"; backupName = "Older Job"; allowedOperations = @("StartFlrRestore") }
+      ) }
+    } -ParameterFilter { $Endpoint -like "restorePoints?platformIdFilter=799a5a3e*" }
+    Mock Write-Log {}
+
+    $result = Get-VBRObjectRestorePoints -VMName "dc01"
+    $result.Id | Should -Be "rp-good"
+  }
+
+  It "returns null when no restore points returned" {
     Mock Invoke-VBRCoreAPI {
       @{ data = @() }
-    } -ParameterFilter { $Endpoint -like "backupObjects?nameFilter=*" }
+    } -ParameterFilter { $Endpoint -like "restorePoints?platformIdFilter=799a5a3e*" }
 
     $result = Get-VBRObjectRestorePoints -VMName "nonexistent-vm"
     $result | Should -BeNullOrEmpty
   }
 
-  It "returns null when backup object has no restore points" {
+  It "returns null and warns when only broken restore points exist" {
     Mock Invoke-VBRCoreAPI {
-      @{ data = @(@{ id = "obj1"; name = "dc01" }) }
-    } -ParameterFilter { $Endpoint -like "backupObjects?nameFilter=*" }
+      @{ data = @(
+        @{ id = "rp-broken"; name = "dc01"; creationTime = "2026-03-08T10:00:00Z"; backupId = "b1"; allowedOperations = @() }
+      ) }
+    } -ParameterFilter { $Endpoint -like "restorePoints?platformIdFilter=799a5a3e*" }
+    Mock Write-Log {}
 
+    $result = Get-VBRObjectRestorePoints -VMName "dc01"
+    $result | Should -BeNullOrEmpty
+    Should -Invoke Write-Log -ParameterFilter { $Level -eq "WARNING" -and $Message -like "*not usable*" }
+  }
+
+  It "ignores restore points whose name doesn't exactly match (substring server-side match)" {
     Mock Invoke-VBRCoreAPI {
-      @{ data = @() }
-    } -ParameterFilter { $Endpoint -like "backupObjects/*/restorePoints*" }
+      @{ data = @(
+        @{ id = "rp-other"; name = "dc01-replica"; creationTime = "2026-03-07T10:00:00Z"; backupId = "b2"; allowedOperations = @("StartFlrRestore") }
+      ) }
+    } -ParameterFilter { $Endpoint -like "restorePoints?platformIdFilter=799a5a3e*" }
 
     $result = Get-VBRObjectRestorePoints -VMName "dc01"
     $result | Should -BeNullOrEmpty
@@ -1705,28 +1728,12 @@ Describe "Get-VBRObjectRestorePoints" {
     Should -Invoke Write-Log -ParameterFilter { $Level -eq "WARNING" }
   }
 
-  It "picks first result when no exact name match" {
-    Mock Invoke-VBRCoreAPI {
-      @{ data = @(@{ id = "obj-other"; name = "dc01-replica" }, @{ id = "obj-second"; name = "dc01-clone" }) }
-    } -ParameterFilter { $Endpoint -like "backupObjects?nameFilter=*" }
-
-    Mock Invoke-VBRCoreAPI {
-      @{ data = @(@{ id = "rp-fallback"; name = "dc01-replica"; creationTime = "2026-03-07T10:00:00Z"; backupId = "b2"; backupName = "Replica Job" }) }
-    } -ParameterFilter { $Endpoint -like "backupObjects/*/restorePoints*" }
-
-    $result = Get-VBRObjectRestorePoints -VMName "dc01"
-    $result.Id | Should -Be "rp-fallback"
-    $result.Name | Should -Be "dc01-replica"
-  }
-
   It "parses ISO 8601 creationTime correctly" {
     Mock Invoke-VBRCoreAPI {
-      @{ data = @(@{ id = "obj1"; name = "dc01" }) }
-    } -ParameterFilter { $Endpoint -like "backupObjects?nameFilter=*" }
-
-    Mock Invoke-VBRCoreAPI {
-      @{ data = @(@{ id = "rp1"; name = "dc01"; creationTime = "2026-03-07T14:30:00Z"; backupId = "b1"; backupName = "Job1" }) }
-    } -ParameterFilter { $Endpoint -like "backupObjects/*/restorePoints*" }
+      @{ data = @(
+        @{ id = "rp1"; name = "dc01"; creationTime = "2026-03-07T14:30:00Z"; backupId = "b1"; backupName = "Job1"; allowedOperations = @("StartFlrRestore") }
+      ) }
+    } -ParameterFilter { $Endpoint -like "restorePoints?platformIdFilter=799a5a3e*" }
 
     $result = Get-VBRObjectRestorePoints -VMName "dc01"
     $result.CreationTime | Should -BeOfType [datetime]
